@@ -2,9 +2,10 @@ import os
 import shutil
 import logging
 import asyncio
+import dataclasses
+import hashlib
 import math
 import time
-import dpath.util
 from datetime import timedelta
 from email.utils import parsedate_to_datetime
 from homeassistant.config_entries import ConfigEntry
@@ -13,8 +14,13 @@ from homeassistant.const import EVENT_HOMEASSISTANT_START
 from homeassistant.helpers.update_coordinator import DataUpdateCoordinator, UpdateFailed
 from homeassistant.helpers.aiohttp_client import async_get_clientsession
 from FlightRadarAPI import FlightRadar24API
+from FlightRadarAPI.core import Core
+from FlightRadarAPI.entities.flight import Flight
+from FlightRadarAPI.flight_tracker_config import FlightTrackerConfig
+from FlightRadarAPI.request import APIClient
 from geopy.distance import geodesic
 from .const import DOMAIN
+from .helpers import get_path
 
 _LOGGER = logging.getLogger(__name__)
 PLATFORMS = ["sensor"]
@@ -36,6 +42,7 @@ ORIGIN_LATITUDE = 'airport/origin/position/latitude'
 ORIGIN_LONGITUDE = 'airport/origin/position/longitude'
 DESTINATION_LATITUDE = 'airport/destination/position/latitude'
 DESTINATION_LONGITUDE = 'airport/destination/position/longitude'
+MAP_JS_PATH = f"/local/community/{DOMAIN}/whats-that-plane-map.js"
 
 def _is_rate_limit_error(error):
     return (
@@ -109,6 +116,16 @@ def setup_frontend_files(hass: HomeAssistant) -> None:
             except OSError as e:
                 _LOGGER.error(f"Failed to copy {filename}: {e}")
 
+def get_map_js_url():
+    source_file = os.path.join(os.path.dirname(__file__), "www", "whats-that-plane-map.js")
+    try:
+        with open(source_file, "rb") as file:
+            version = hashlib.sha256(file.read()).hexdigest()[:8]
+    except OSError as err:
+        _LOGGER.warning("Could not version map card resource: %s", err)
+        return MAP_JS_PATH
+    return f"{MAP_JS_PATH}?v={version}"
+
 async def register_lovelace_resource(hass, url):
     lovelace = hass.data.get("lovelace")
     if lovelace is None:
@@ -124,9 +141,16 @@ async def register_lovelace_resource(hass, url):
         _LOGGER.warning("Lovelace resources is None.")
         return
 
-    if any(res["url"] == url for res in resources.async_items()):
-        _LOGGER.info(f"Lovelace resource '{url}' is already registered.")
-        return
+    for resource in resources.async_items():
+        if resource["url"] == url:
+            _LOGGER.info(f"Lovelace resource '{url}' is already registered.")
+            return
+        if resource["url"].split("?", 1)[0] == url.split("?", 1)[0]:
+            try:
+                await resources.async_update_item(resource["id"], {"res_type": "module", "url": url})
+            except Exception as e:
+                _LOGGER.error(f"Failed to update Lovelace resource: {e}")
+            return
 
     _LOGGER.info(f"Registering Lovelace resource: {url}")
     try:
@@ -143,11 +167,10 @@ async def async_setup(hass: HomeAssistant, config: dict) -> bool:
 
 async def async_setup_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:
     await hass.async_add_executor_job(setup_frontend_files, hass)
+    map_js_url = await hass.async_add_executor_job(get_map_js_url)
 
     async def _register_resource(event: Event | None = None) -> None:
-        await register_lovelace_resource(
-            hass, f"/local/community/{DOMAIN}/whats-that-plane-map.js"
-        )
+        await register_lovelace_resource(hass, map_js_url)
 
         hass.data.pop("whats_that_plane_listener", None)
 
@@ -174,7 +197,7 @@ async def update_listener(hass: HomeAssistant, entry: ConfigEntry) -> None:
 async def async_unload_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:
     if len(hass.config_entries.async_entries(DOMAIN)) == 1:
         _LOGGER.info("Last entry for What's that plane?! being removed, cleaning up resources.")
-        await async_remove_lovelace_resource(hass, f"/local/community/{DOMAIN}/whats-that-plane-map.js")
+        await async_remove_lovelace_resource(hass, MAP_JS_PATH)
         await hass.async_add_executor_job(remove_frontend_files, hass)
 
 
@@ -197,7 +220,10 @@ async def async_remove_lovelace_resource(hass: HomeAssistant, url: str):
     lovelace = hass.data.get("lovelace")
     if lovelace and hasattr(lovelace, "resources"):
         resources = lovelace.resources
-        resource_to_remove = next((res for res in resources.async_items() if res["url"] == url), None)
+        resource_to_remove = next(
+            (res for res in resources.async_items() if res["url"].split("?", 1)[0] == url.split("?", 1)[0]),
+            None,
+        )
         
         if resource_to_remove:
             try:
@@ -243,7 +269,7 @@ class WhatsThatPlaneCoordinator(DataUpdateCoordinator):
                 update_interval = timedelta(seconds=MIN_UPDATE_INTERVAL_SECONDS)
 
         self.fr_api = FlightRadar24API()
-        self.scraper = None                           
+        self._feed_client = APIClient()
         self.tracked_flights = {}
         self.historic_flights = []
         self._normal_update_interval = update_interval
@@ -268,19 +294,17 @@ class WhatsThatPlaneCoordinator(DataUpdateCoordinator):
             update_interval=self._normal_update_interval,
         )
 
-    def _get_flight_details_scraper(self, flight_id: str) -> dict:
-        import cloudscraper
-        if self.scraper is None:
-            self.scraper = cloudscraper.create_scraper()
-            self.scraper.get("https://www.flightradar24.com/")
-        
-        url = f"https://data-live.flightradar24.com/clickhandler/?flight={flight_id}"
-        response = self.scraper.get(url, timeout=10)
-        if response.status_code == 403:
-            self.scraper.get("https://www.flightradar24.com/")
-            response = self.scraper.get(url, timeout=10)
-        response.raise_for_status()
-        return response.json()
+    def _fetch_flights(self, bounds):
+        # get_flights retries empty areas, even when full_count is global.
+        params = {**dataclasses.asdict(FlightTrackerConfig()), "bounds": bounds}
+        response = self._feed_client.request(
+            Core.real_time_flight_tracker_data_url, params=params, headers=Core.json_headers, timeout=10
+        )
+        return [
+            Flight(flight_id, flight_info)
+            for flight_id, flight_info in response.get_json_content().items()
+            if flight_id and flight_id[0].isnumeric()
+        ]
 
     @property
     def config(self):
@@ -296,7 +320,7 @@ class WhatsThatPlaneCoordinator(DataUpdateCoordinator):
     def _schedule_planespotters_photo(self, flight, flight_info):
         if not self.config.get("use_planespotters_photos", False):
             return
-        hex_code = dpath.util.get(flight_info["data"], "aircraft/hex", default=None)
+        hex_code = get_path(flight_info["data"], "aircraft/hex", default=None)
         hex_code = hex_code or getattr(flight, "icao_24bit", None)
         if not isinstance(hex_code, str):
             return
@@ -388,7 +412,7 @@ class WhatsThatPlaneCoordinator(DataUpdateCoordinator):
 
     def _schedule_airline_logo(self, flight, flight_info):
         flight_info["data"]["airline_logo_link"] = None
-        airline_icao = dpath.util.get(flight_info["data"], "airline/code/icao", default=None)
+        airline_icao = get_path(flight_info["data"], "airline/code/icao", default=None)
         airline_icao = airline_icao or getattr(flight, "airline_icao", None)
         flight_info.pop("logo_icao", None)
         if not isinstance(airline_icao, str):
@@ -523,7 +547,7 @@ class WhatsThatPlaneCoordinator(DataUpdateCoordinator):
                 self.fr_api.get_bounds_by_point, your_latitude, your_longitude, radius_km
             )
             all_flights = await self.hass.async_add_executor_job(
-                self.fr_api.get_flights, None, bounds
+                self._fetch_flights, bounds
             )
             feed_received_at = time.monotonic()
             if self._feed_rate_limit_started_at is not None:
@@ -545,10 +569,6 @@ class WhatsThatPlaneCoordinator(DataUpdateCoordinator):
                 if flight.latitude is None or flight.longitude is None:
                     continue
 
-                flight_distance_km = geodesic((your_latitude, your_longitude), (flight.latitude, flight.longitude)).km
-                if flight_distance_km > config["radius_km"]:
-                    continue
-
                 flight_altitude_for_filter = flight.altitude if flight.altitude is not None else 0
                 if not (minimum_altitude <= flight_altitude_for_filter <= maximum_altitude):
                     continue
@@ -556,6 +576,9 @@ class WhatsThatPlaneCoordinator(DataUpdateCoordinator):
                 flight_bearing = self._calculate_bearing(your_latitude, your_longitude, flight.latitude, flight.longitude)
 
                 if self._is_within_fov(flight_bearing, config["facing_direction"], config["fov_cone"]):
+                    flight_distance_km = geodesic((your_latitude, your_longitude), (flight.latitude, flight.longitude)).km
+                    if flight_distance_km > config["radius_km"]:
+                        continue
                     currently_visible_ids.add(flight_id)
 
                     if flight_id not in self.tracked_flights:
@@ -566,7 +589,10 @@ class WhatsThatPlaneCoordinator(DataUpdateCoordinator):
                     # Even flights without cached details must respect the 429 cooldown.
                     if not self._details_are_fresh(flight_info) and self._details_retry_allowed(flight_info):
                         try:
-                            flight_details.update(await self.hass.async_add_executor_job(self._get_flight_details_scraper, flight.id))
+                            details = await self.hass.async_add_executor_job(self.fr_api.get_flight_details, flight)
+                            if not details.get("trail") and flight_details.get("trail"):
+                                details["trail"] = flight_details["trail"]
+                            flight_details.update(details)
                         except Exception as e:
                             flight_info["details_pending"] = _is_rate_limit_error(e)
                             if flight_info["details_pending"]:
@@ -607,7 +633,7 @@ class WhatsThatPlaneCoordinator(DataUpdateCoordinator):
                         
                     flight_details['callsign'] = flight.callsign
 
-                    if 'trail' not in flight_details:
+                    if not isinstance(flight_details.get('trail'), list):
                         flight_details['trail'] = []
 
                     latest_point = {
@@ -618,14 +644,15 @@ class WhatsThatPlaneCoordinator(DataUpdateCoordinator):
                         "hd": flight.heading,
                         "ts": int(time.time())
                     }
-                    if not flight_details['trail'] or (flight_details['trail'][0]['lat'] != latest_point['lat'] and flight_details['trail'][0]['lng'] != latest_point['lng']):
+                    if not flight_details['trail'] or (flight_details['trail'][0]['lat'] != latest_point['lat'] or flight_details['trail'][0]['lng'] != latest_point['lng']):
                         flight_details['trail'].insert(0, latest_point)
 
-                    dpath.util.new(flight_details, 'identification/id', flight.id)
-                    dpath.util.new(flight_details, 'identification/callsign', flight.callsign)
+                    if not isinstance(flight_details.get('identification'), dict):
+                        flight_details['identification'] = {}
+                    flight_details['identification'].update(id=flight.id, callsign=flight.callsign)
                     
-                    origin_position = (dpath.util.get(flight_details, ORIGIN_LATITUDE, default=None), dpath.util.get(flight_details, ORIGIN_LONGITUDE, default=None))
-                    destination_position = (dpath.util.get(flight_details, DESTINATION_LATITUDE, default=None), dpath.util.get(flight_details, DESTINATION_LONGITUDE, default=None))
+                    origin_position = (get_path(flight_details, ORIGIN_LATITUDE, default=None), get_path(flight_details, ORIGIN_LONGITUDE, default=None))
+                    destination_position = (get_path(flight_details, DESTINATION_LATITUDE, default=None), get_path(flight_details, DESTINATION_LONGITUDE, default=None))
                     current_position = (flight.latitude, flight.longitude)
                     
                     total_distance, distance_traveled, progress_percent = 0, 0, 0

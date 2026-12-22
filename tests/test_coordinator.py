@@ -1,8 +1,10 @@
 import ast
 import asyncio
+import dataclasses
 import json
 import logging
 import math
+import runpy
 import time
 import unittest
 from datetime import timedelta
@@ -14,6 +16,7 @@ from unittest.mock import patch
 
 
 SOURCE = Path(__file__).resolve().parents[1] / "custom_components" / "whats_that_plane" / "__init__.py"
+get_path = runpy.run_path(str(SOURCE.with_name("helpers.py")))["get_path"]
 
 
 class FakeCoordinator:
@@ -102,20 +105,18 @@ class FakeAPI:
             raise self.error
         return self.flights
 
-
-def nested_get(data, path, default=None):
-    for key in path.split("/"):
-        if not isinstance(data, dict) or key not in data:
-            return default
-        data = data[key]
-    return data
+    def get_flight_details(self, flight):
+        return {}
 
 
-def nested_new(data, path, value):
-    keys = path.split("/")
-    for key in keys[:-1]:
-        data = data.setdefault(key, {})
-    data[keys[-1]] = value
+@dataclasses.dataclass
+class FakeFlightTrackerConfig:
+    limit: int = 1500
+
+
+class FakeFeedClient:
+    def request(self, *args, **kwargs):
+        raise AssertionError("Feed request was not mocked")
 
 
 def distance_between(origin, destination):
@@ -136,6 +137,10 @@ def load_coordinator():
         "HomeAssistant": FakeHass,
         "ConfigEntry": SimpleNamespace,
         "FlightRadar24API": FakeAPI,
+        "APIClient": FakeFeedClient,
+        "Core": SimpleNamespace(real_time_flight_tracker_data_url="feed", json_headers={}),
+        "FlightTrackerConfig": FakeFlightTrackerConfig,
+        "Flight": lambda flight_id, info: SimpleNamespace(id=flight_id, info=info),
         "UpdateFailed": RuntimeError,
         "DOMAIN": "whats_that_plane",
         "_LOGGER": logging.getLogger(__name__),
@@ -143,10 +148,11 @@ def load_coordinator():
         "math": math,
         "time": time,
         "asyncio": asyncio,
+        "dataclasses": dataclasses,
         "parsedate_to_datetime": parsedate_to_datetime,
         "async_get_clientsession": lambda hass: hass.photo_session,
         "geodesic": distance_between,
-        "dpath": SimpleNamespace(util=SimpleNamespace(get=nested_get, new=nested_new)),
+        "get_path": get_path,
     }
     tree = ast.parse(SOURCE.read_text(encoding="utf-8"))
     nodes = [
@@ -180,7 +186,7 @@ class CoordinatorTests(unittest.IsolatedAsyncioTestCase):
             altitude=30000, ground_speed=400, heading=90, callsign="TEST123",
         )
         self.coordinator.fr_api.flights = [self.flight]
-        self.coordinator._get_flight_details_scraper = lambda flight_id: {}
+        self.coordinator._fetch_flights = lambda bounds: self.coordinator.fr_api.get_flights(None, bounds)
         self.flight.icao_24bit = "ABC123"
         self.coordinator.hass.photo_session = FakePhotoSession(FakePhotoResponse({"photos": [{
             "thumbnail_large": {"src": "https://example.com/aircraft.jpg"},
@@ -190,6 +196,50 @@ class CoordinatorTests(unittest.IsolatedAsyncioTestCase):
 
     async def asyncTearDown(self):
         await self.coordinator.async_cancel_photo_tasks()
+
+    async def test_feed_uses_one_request_for_empty_area(self):
+        response = SimpleNamespace(get_json_content=lambda: {"full_count": 50, "version": 1})
+        with patch.object(self.coordinator._feed_client, "request", return_value=response) as request:
+            result = type(self.coordinator)._fetch_flights(self.coordinator, "bounds")
+        self.assertEqual(result, [])
+        request.assert_called_once_with(
+            "feed", params={"limit": 1500, "bounds": "bounds"}, headers={}, timeout=10,
+        )
+
+    async def test_feed_parses_flights_and_propagates_errors(self):
+        response = SimpleNamespace(get_json_content=lambda: {"123abc": [1, 2], "full_count": 1})
+        with patch.object(self.coordinator._feed_client, "request", return_value=response):
+            flights = type(self.coordinator)._fetch_flights(self.coordinator, "bounds")
+        self.assertEqual([(flight.id, flight.info) for flight in flights], [("123abc", [1, 2])])
+        with patch.object(self.coordinator._feed_client, "request", side_effect=RateLimitError):
+            with self.assertRaises(RateLimitError):
+                type(self.coordinator)._fetch_flights(self.coordinator, "bounds")
+
+    async def test_detail_refresh_keeps_trail_and_records_single_axis_movement(self):
+        details = self.coordinator.fr_api.get_flight_details
+        with patch.object(self.coordinator.fr_api, "get_flight_details", wraps=details) as fetch_details:
+            await self.coordinator._async_update_data()
+            self.flight.latitude += 0.001
+            self.coordinator.tracked_flights[self.flight.id]["details_updated_at"] = 0
+            fetch_details.side_effect = lambda flight: {"trail": None}
+            await self.coordinator._async_update_data()
+        self.assertEqual(fetch_details.call_count, 2)
+        fetch_details.assert_called_with(self.flight)
+        trail = self.coordinator.tracked_flights[self.flight.id]["data"]["trail"]
+        self.assertEqual(len(trail), 2)
+        self.assertEqual(trail[0]["lat"], self.flight.latitude)
+
+    async def test_nested_lookup_handles_lists_and_missing_values(self):
+        flight = {"aircraft": {"images": [{"src": "image"}]}, "missing": None}
+        self.assertEqual(get_path(flight, "aircraft/images/0/src"), "image")
+        for path in ("aircraft/images/2/src", "aircraft/images/x/src", "missing/field", "unknown"):
+            self.assertEqual(get_path(flight, path, "default"), "default")
+
+    async def test_outside_fov_skips_distance_calculation(self):
+        self.coordinator.config.update(facing_direction=180, fov_cone=30)
+        globals_ = type(self.coordinator)._async_update_data.__globals__
+        with patch.dict(globals_, {"geodesic": lambda *args: self.fail("distance was calculated")}):
+            self.assertEqual(await self.coordinator._async_update_data(), [])
 
     def enable_logo_response(self, *, status=200, headers=None, body=None, gate=None):
         self.flight.airline_icao = "tst"
@@ -297,6 +347,7 @@ class CoordinatorTests(unittest.IsolatedAsyncioTestCase):
         self.enable_logo_response(gate=gate)
         await self.coordinator._async_update_data()
         task = self.coordinator._airline_logo_tasks["TST"]
+        self.coordinator.tracked_flights[self.flight.id]["last_seen"] -= 1
         self.coordinator.fr_api.flights = []
         self.assertEqual(await self.coordinator._async_update_data(), [])
         gate.set()
@@ -366,6 +417,7 @@ class CoordinatorTests(unittest.IsolatedAsyncioTestCase):
         self.coordinator.hass.photo_session.response.gate = gate
         await self.coordinator._async_update_data()
         task = self.coordinator._planespotters_tasks["abc123"]
+        self.coordinator.tracked_flights[self.flight.id]["last_seen"] -= 1
         self.coordinator.fr_api.flights = []
         self.assertEqual(await self.coordinator._async_update_data(), [])
         gate.set()
@@ -497,7 +549,7 @@ class CoordinatorTests(unittest.IsolatedAsyncioTestCase):
             ast.Dict(keys=[key for key, value in selected], values=[value for key, value in selected]), output
         )
         flight = {"planespotters": {"link": "image", "photographer": "Author", "page": "page"}}
-        namespace = {"flight": flight, "dpath": SimpleNamespace(util=SimpleNamespace(get=nested_get))}
+        namespace = {"flight": flight, "get_path": get_path}
         data = eval(compile(ast.Expression(projected), "sensor.py", "eval"), namespace)
         self.assertEqual(data, {
             "planespotters_photo_link": "image", "planespotters_photographer": "Author", "planespotters_photo_page": "page",
@@ -515,12 +567,14 @@ class CoordinatorTests(unittest.IsolatedAsyncioTestCase):
 
     async def test_outside_radius_moves_to_history(self):
         self.assertEqual(len(await self.coordinator._async_update_data()), 1)
+        self.coordinator.tracked_flights[self.flight.id]["last_seen"] -= 1
         self.flight.latitude += 0.03
         self.assertEqual(await self.coordinator._async_update_data(), [])
         self.assertEqual(len(self.coordinator.historic_flights), 1)
 
     async def test_missing_flight_moves_to_history(self):
         await self.coordinator._async_update_data()
+        self.coordinator.tracked_flights[self.flight.id]["last_seen"] -= 1
         self.coordinator.fr_api.flights = []
         self.assertEqual(await self.coordinator._async_update_data(), [])
         self.assertEqual(len(self.coordinator.historic_flights), 1)
@@ -616,7 +670,7 @@ class CoordinatorTests(unittest.IsolatedAsyncioTestCase):
         def rate_limited_details(flight_id):
             raise RateLimitError()
 
-        self.coordinator._get_flight_details_scraper = rate_limited_details
+        self.coordinator.fr_api.get_flight_details = rate_limited_details
         self.assertEqual(len(await self.coordinator._async_update_data()), 1)
         self.assertTrue(self.coordinator.tracked_flights[self.flight.id]["details_pending"])
         self.assertEqual(self.coordinator.update_interval, timedelta(seconds=10))
@@ -630,6 +684,42 @@ class CoordinatorTests(unittest.IsolatedAsyncioTestCase):
             self.assertEqual(len(await self.coordinator._async_update_data()), 1)
         with patch.object(time, "time", return_value=1031):
             self.assertEqual(await self.coordinator._async_update_data(), [])
+
+
+class MapResourceTests(unittest.IsolatedAsyncioTestCase):
+    async def test_updates_and_removes_existing_versioned_resource(self):
+        tree = ast.parse(SOURCE.read_text(encoding="utf-8"))
+        nodes = [
+            node for node in tree.body
+            if isinstance(node, ast.AsyncFunctionDef)
+            and node.name in {"register_lovelace_resource", "async_remove_lovelace_resource"}
+        ]
+        namespace = {"HomeAssistant": FakeHass, "_LOGGER": logging.getLogger(__name__)}
+        exec(compile(ast.Module(body=nodes, type_ignores=[]), str(SOURCE), "exec"), namespace)
+
+        class Resources:
+            def __init__(self):
+                self.items = [{"id": "map", "url": "/local/map.js?v=old"}]
+
+            def async_items(self):
+                return self.items
+
+            async def async_update_item(self, item_id, values):
+                self.items[0].update(values)
+
+            async def async_delete_item(self, item_id):
+                self.items.clear()
+
+            async def async_create_item(self, values):
+                self.items.append(values)
+
+        resources = Resources()
+        hass = SimpleNamespace(data={"lovelace": SimpleNamespace(resources=resources)})
+        await namespace["register_lovelace_resource"](hass, "/local/map.js?v=new")
+        self.assertEqual(len(resources.items), 1)
+        self.assertEqual(resources.items[0]["url"], "/local/map.js?v=new")
+        await namespace["async_remove_lovelace_resource"](hass, "/local/map.js")
+        self.assertEqual(resources.items, [])
 
 
 if __name__ == "__main__":

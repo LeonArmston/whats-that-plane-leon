@@ -12,6 +12,7 @@ class WhatsThatPlaneMap extends HTMLElement {
     this._locationMarker = null;
     this._fovCone = null;
     this._updateTimer = null;
+    this._lastEntityState = null;
     this.goldenRatioConjugate = 0.61803398875;
     this.hue = Math.random();
     this._selectedFlightId = null;
@@ -39,6 +40,23 @@ class WhatsThatPlaneMap extends HTMLElement {
           background-color: var(--card-background-color, #fff);
           color: var(--primary-text-color, #000);
           font-family: var(--primary-font-family, sans-serif);
+        }
+        #status {
+          position: absolute;
+          top: 10px;
+          left: 50%;
+          transform: translateX(-50%);
+          z-index: 1000;
+          max-width: 70%;
+          padding: 4px 10px;
+          border-radius: 4px;
+          background: var(--card-background-color, #fff);
+          color: var(--primary-text-color, #000);
+          border: 1px solid var(--divider-color, #777);
+          font-family: var(--primary-font-family, sans-serif);
+          font-size: 12px;
+          text-align: center;
+          pointer-events: none;
         }
         #loader {
           position: absolute;
@@ -149,6 +167,7 @@ class WhatsThatPlaneMap extends HTMLElement {
       <div id="loader"><div class="lds-ring"><div></div><div></div><div></div><div></div></div><p>Loading Map...</p></div>
       <div id="map-container">
         <div id="map"></div>
+        <div id="status" role="status" hidden></div>
         <div id="info-card">
           <div id="info-card-header">
             <div id="info-card-header-text">
@@ -221,6 +240,8 @@ class WhatsThatPlaneMap extends HTMLElement {
           return;
       }
       this._config = config;
+      this._lastEntityState = null;
+      if (this._hass && this._map) this.hass = this._hass;
   }
 
   renderError(error) {
@@ -228,13 +249,18 @@ class WhatsThatPlaneMap extends HTMLElement {
   }
 
   set hass(hass) {
-      if (!hass || !this._map) return;
+      if (!hass) return;
       this._hass = hass;
+      if (!this._map || !this._config) return;
 
       if (!this.mapInitialized && this._hass.config) {
           this._map.setView([this._hass.config.latitude, this._hass.config.longitude], 11);
           this.mapInitialized = true;
       }
+
+      const entityState = hass.states[this._config.entity];
+      if (entityState === this._lastEntityState) return;
+      this._lastEntityState = entityState;
 
       if (this._updateTimer) {
         cancelAnimationFrame(this._updateTimer);
@@ -396,7 +422,8 @@ class WhatsThatPlaneMap extends HTMLElement {
             await this._loadScript('/local/community/whats_that_plane/leaflet.js');
         }
 
-        if (L.DomUtil.setPosition) {
+        if (L.DomUtil.setPosition && !L.DomUtil.__whatsThatPlanePatched) {
+            L.DomUtil.__whatsThatPlanePatched = true;
             const originalSetPosition = L.DomUtil.setPosition;
             L.DomUtil.setPosition = function (el, point) {
                 originalSetPosition(el, point.floor());
@@ -490,6 +517,7 @@ class WhatsThatPlaneMap extends HTMLElement {
         });
         const mapContainer = this.shadowRoot.getElementById('map-container');
         resizeObserver.observe(mapContainer);
+        if (this._hass) this.hass = this._hass;
 
     } catch (error) {
         this.renderError('Could not load the map. Please check your internet connection.');
@@ -577,15 +605,28 @@ class WhatsThatPlaneMap extends HTMLElement {
     if (!this._hass) return;
     const entityState = this._hass.states[this._config.entity];
     if (!entityState) {
-        this.renderError(`Entity not found: ${this._config.entity}`);
+        this._setStatus(`Entity not found: ${this._config.entity}`);
+        return;
+    }
+    if (['unavailable', 'unknown'].includes(entityState.state) || !entityState.attributes?.config) {
+        this._setStatus(this.staticElementsDrawn
+            ? 'Flight data temporarily unavailable, showing last known flights'
+            : 'Waiting for flight data');
         return;
     }
 
+    this._setStatus('');
     this._state = entityState;
     this._updateTileLayer();
 
     if (!this.staticElementsDrawn) this.drawStaticElements();
     this.drawFlightElements();
+  }
+
+  _setStatus(message) {
+    const status = this.shadowRoot.getElementById('status');
+    status.textContent = message;
+    status.hidden = !message;
   }
 
   drawStaticElements() {
@@ -723,12 +764,13 @@ class WhatsThatPlaneMap extends HTMLElement {
 
   _zoomToOrigin(flight) {
     if (!flight || !this._map) return;
-    this._temporarilyHidePaths();
     if (flight.origin_latitude && flight.origin_longitude) {
+        this._temporarilyHidePaths();
         this._map.flyTo([flight.origin_latitude, flight.origin_longitude], 12, { duration: 0.5 });
     } else if (flight.trail && flight.trail.length > 0) {
         const firstPoint = flight.trail[flight.trail.length - 1];
         if (firstPoint.lat && firstPoint.lng) {
+            this._temporarilyHidePaths();
             this._map.flyTo([firstPoint.lat, firstPoint.lng], 12, { duration: 0.5 });
         }
     }
@@ -736,8 +778,8 @@ class WhatsThatPlaneMap extends HTMLElement {
 
   _zoomToDestination(flight) {
     if (!flight || !this._map) return;
-    this._temporarilyHidePaths();
     if (flight.destination_latitude && flight.destination_longitude) {
+        this._temporarilyHidePaths();
         this._map.flyTo([flight.destination_latitude, flight.destination_longitude], 12, { duration: 0.5 });
     }
   }
@@ -828,14 +870,22 @@ class WhatsThatPlaneMap extends HTMLElement {
   }
 
   _loadScript(src) {
-    return new Promise((resolve, reject) => {
-      if (document.querySelector(`script[src="${src}"]`)) { resolve(); return; }
-      const script = document.createElement('script');
-      script.src = src;
-      script.onload = resolve;
-      script.onerror = reject;
-      document.head.appendChild(script);
-    });
+    window.__whatsThatPlaneScripts = window.__whatsThatPlaneScripts || {};
+    const loads = window.__whatsThatPlaneScripts;
+    if (!loads[src]) {
+      loads[src] = new Promise((resolve, reject) => {
+        const script = document.createElement('script');
+        script.src = src;
+        script.onload = resolve;
+        script.onerror = (error) => {
+          script.remove();
+          delete loads[src];
+          reject(error);
+        };
+        document.head.appendChild(script);
+      });
+    }
+    return loads[src];
   }
 
   getCardSize() { return 6; }

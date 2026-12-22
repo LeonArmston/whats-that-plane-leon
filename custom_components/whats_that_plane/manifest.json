@@ -7,8 +7,6 @@
   "codeowners": ["@LeonArmston"],
   "requirements": [
     "FlightRadarAPI==1.6.1",
-    "cloudscraper==1.2.71",
-    "dpath==2.2.0",
     "geopy==2.4.1",
     "pycountry==24.6.1"
   ],

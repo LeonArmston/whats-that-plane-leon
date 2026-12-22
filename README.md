@@ -111,6 +111,10 @@ After configuring the integration, a new sensor named `sensor.visible_flights` w
 
 Flight details are cached for five minutes while live position data continues updating each poll. If a detail request receives HTTP 429, retries for that flight are delayed for three minutes to reduce FlightRadar24 rate limiting.
 
+The flight-list feed uses one request per poll, including when no aircraft are nearby. If the feed is rate-limited, unverified live flights move to history and polling continues at the configured interval.
+
+The map keeps its last display when sensor data is temporarily unavailable and resumes updating when it returns. The integration versions its registered map resource automatically when the card changes.
+
 Enable **Use Planespotters aircraft photos** during setup or in the integration's Configure dialog to fetch optional photos by aircraft ICAO hex. Requests run in the background without delaying flight polling. Photos are cached in memory for 24 hours, no-photo results for six hours, and failures for three minutes; caches reset on reload or restart. Photo requests are serialized and spaced, and a Planespotters 429 pauses only photo lookups, respecting longer `Retry-After` values.
 
 The existing FlightRadar24 image attributes remain unchanged. Updated dashboard examples below prefer `planespotters_photo_link` when available and otherwise use FlightRadar24 images. Existing custom cards need to use the new attribute and display `planespotters_photographer` with a link to `planespotters_photo_page`; enabling the option alone does not change an existing card. Background results also enrich retained historic flights without making them live again.
